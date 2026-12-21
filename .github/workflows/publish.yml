@@ -24,12 +24,12 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Configure GitHub Pages
-        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Validate and unpack website
         shell: bash
@@ -39,7 +39,8 @@ jobs:
           from pathlib import Path
           from html.parser import HTMLParser
           from urllib.parse import urlsplit, unquote
-          import hashlib, json, posixpath, re, stat, zipfile
+          from xml.etree import ElementTree as ET
+          import hashlib, json, posixpath, re, stat, zipfile, zlib
           CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                  "img-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; "
                  "base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'")
@@ -59,12 +60,122 @@ jobs:
           def release_require(condition,message):
            if not condition:raise ValueError("Release security check: "+message)
 
+          # Strip nonessential location, author, camera and editing metadata without
+          # re-encoding pixels. Preserve colour profiles, colour/scale information and
+          # encoded raster data. Refuse non-normalized EXIF orientation, which would
+          # otherwise change the display after removal.
+          def check_exif_orientation(raw):
+           if raw.startswith(b"Exif\0\0"):raw=raw[6:]
+           release_require(len(raw)>=8 and raw[:2] in (b"II",b"MM"),"invalid EXIF TIFF header")
+           endian="little" if raw[:2]==b"II" else "big"
+           read=lambda p,n:int.from_bytes(raw[p:p+n],endian)
+           release_require(read(2,2)==42,"invalid EXIF TIFF signature")
+           offset=read(4,4)
+           release_require(offset>=8 and offset+2<=len(raw),"invalid EXIF directory")
+           count=read(offset,2)
+           release_require(offset+2+12*count<=len(raw),"truncated EXIF directory")
+           for n in range(count):
+            p=offset+2+12*n
+            if read(p,2)==274:
+             release_require(read(p+2,2)==3 and read(p+4,4)==1 and read(p+8,2) in (0,1),
+                             "normalize image EXIF orientation before importing")
+
+          def strip_raster_metadata(data):
+           if data.startswith(b"\xff\xd8\xff"):
+            parts=[data[:2]];p=2;scan=False;seen_scan=False
+            while p<len(data):
+             if scan:
+              start=p
+              while True:
+               q=data.find(b"\xff",p)
+               release_require(q>=0,"missing JPEG end marker")
+               r=q+1
+               while r<len(data) and data[r]==255:r+=1
+               release_require(r<len(data),"truncated JPEG marker")
+               if data[r]==0 or 0xd0<=data[r]<=0xd7:p=r+1;continue
+               parts.append(data[start:q]);p=q;scan=False;break
+             start=p
+             release_require(p<len(data) and data[p]==255,"invalid JPEG marker")
+             while p<len(data) and data[p]==255:p+=1
+             release_require(p<len(data),"truncated JPEG marker")
+             marker=data[p];p+=1
+             if marker==0xd9:
+              release_require(seen_scan,"JPEG contains no image scan")
+              parts.append(data[start:p]);return b"".join(parts)
+             release_require(marker not in (0,0xd8) and not 0xd0<=marker<=0xd7,"unexpected JPEG marker")
+             if marker==1:
+              parts.append(data[start:p]);continue
+             release_require(p+2<=len(data),"missing JPEG segment length")
+             length=int.from_bytes(data[p:p+2],"big")
+             release_require(length>=2 and p+length<=len(data),"invalid JPEG segment length")
+             body=data[p+2:p+length];end=p+length
+             if marker==0xe1 and body.startswith(b"Exif\0\0"):check_exif_orientation(body)
+             # Only standard rendering-related application segments are retained.
+             keep=(not 0xe0<=marker<=0xef and marker!=0xfe or
+                   marker==0xe0 and body.startswith(b"JFIF\0") or
+                   marker==0xe2 and body.startswith(b"ICC_PROFILE\0") or
+                   marker==0xee and body.startswith(b"Adobe"))
+             if keep:parts.append(data[start:end])
+             p=end
+             if marker==0xda:scan=True;seen_scan=True
+            raise ValueError("Release security check: missing JPEG end marker")
+           if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            parts=[data[:8]];p=8;seen_data=False
+            # PNG pixel, transparency, colour, scaling and animation chunks.
+            safe={b'IHDR',b'PLTE',b'IDAT',b'IEND',b'tRNS',b'bKGD',b'cHRM',b'gAMA',b'iCCP',b'sRGB',b'sBIT',b'pHYs',b'cICP',b'mDCV',b'cLLI',b'acTL',b'fcTL',b'fdAT',b'hIST',b'sPLT'}
+            while p<len(data):
+             release_require(p+12<=len(data),"truncated PNG chunk")
+             n=int.from_bytes(data[p:p+4],"big");kind=data[p+4:p+8];end=p+12+n
+             release_require(end<=len(data),"invalid PNG chunk length")
+             payload=data[p+8:p+8+n]
+             release_require(zlib.crc32(kind+payload)==int.from_bytes(data[p+8+n:end],"big"),"invalid PNG CRC")
+             if p==8:release_require(kind==b"IHDR" and n==13,"invalid PNG header")
+             if kind==b"eXIf":check_exif_orientation(payload)
+             if kind==b"IDAT":seen_data=True
+             if kind in safe:parts.append(data[p:end])
+             else:release_require(97<=kind[0]<=122,"unknown critical PNG chunk")
+             p=end
+             if kind==b"IEND":
+              release_require(n==0 and seen_data,"invalid PNG end")
+              return b"".join(parts)
+            raise ValueError("Release security check: missing PNG end")
+           if data.startswith(b"RIFF") and data[8:12]==b"WEBP":
+            release_require(len(data)>=12,"invalid WebP header")
+            end=8+int.from_bytes(data[4:8],"little")
+            release_require(12<=end<=len(data),"invalid WebP container size")
+            p=12;parts=[];seen_image=False
+            while p<end:
+             release_require(p+8<=end,"truncated WebP chunk")
+             kind=data[p:p+4];n=int.from_bytes(data[p+4:p+8],"little");q=p+8+n+(n%2)
+             release_require(q<=end,"invalid WebP chunk length")
+             payload=data[p+8:p+8+n]
+             if kind==b"EXIF":check_exif_orientation(payload)
+             if kind in {b"VP8 ",b"VP8L",b"ANMF"}:seen_image=True
+             if kind==b"VP8X":
+              release_require(n==10,"invalid WebP extended header")
+              payload=bytes([payload[0]&~0x0c])+payload[1:] # EXIF/XMP flags
+              parts.append(kind+n.to_bytes(4,"little")+payload)
+             elif kind in {b"VP8 ",b"VP8L",b"ALPH",b"ICCP",b"ANIM",b"ANMF"}:
+              parts.append(data[p:q])
+             p=q
+            release_require(p==end and seen_image,"invalid WebP image container")
+            body=b"WEBP"+b"".join(parts)
+            return b"RIFF"+len(body).to_bytes(4,"little")+body
+           raise ValueError("Release security check: unsupported raster type; export JPEG, PNG or WebP")
+
+          def check_public_image(name,data):
+           suffix=Path(name).suffix
+           kind=("jpeg" if data.startswith(b"\xff\xd8\xff") else "png" if data.startswith(b"\x89PNG\r\n\x1a\n") else "webp" if data.startswith(b"RIFF") and data[8:12]==b"WEBP" else "")
+           release_require((suffix in (".jpg",".jpeg") and kind=="jpeg") or suffix=="."+kind and kind in ("png","webp"),name+": wrong raster type or extension")
+           release_require(strip_raster_metadata(data)==data,name+": image still contains removable metadata")
+
+
           def release_name(name):
            # Only the public export format: no private source, dotfiles (except
            # .nojekyll), executable server files, verification tokens, or arbitrary paths.
            return (name in (".nojekyll","index.html","robots.txt","sitemap.xml","favicon.png") or
             bool(re.fullmatch(r"(?:[a-z]{2}/)?(?:articles/[a-z0-9-]+/)?index\.html",name)) or
-            bool(re.fullmatch(r"assets/[a-z0-9-]+\.(?:jpg|jpeg|png|webp|avif|ico)",name)) or
+            bool(re.fullmatch(r"assets/[a-z0-9-]+\.(?:jpg|jpeg|png|webp)",name)) or
             bool(re.fullmatch(r"assets/site(?:\.[0-9a-f]{12})?\.(?:css|js)",name)))
 
           def check_secret_signatures(text,name):
@@ -88,7 +199,7 @@ jobs:
           class ReleaseHTML(HTMLParser):
            def __init__(self,name,names):
             super().__init__(convert_charrefs=True)
-            self.name=name;self.names=names;self.csp=0;self.script_data=None;self.script_text=[];self.js_count=0;self.resource_seen=False
+            self.name=name;self.names=names;self.csp=0;self.referrer=0;self.script_data=None;self.script_text=[];self.js_count=0;self.resource_seen=False
            def handle_startendtag(self,tag,attrs):
             self.handle_starttag(tag,attrs)
             self.handle_endtag(tag)
@@ -98,6 +209,9 @@ jobs:
             release_require(tag not in {"iframe","frame","frameset","object","embed","base","form","input","textarea","style","foreignobject"},name+": unexpected active element "+tag)
             release_require(not any(k.startswith("on") for k in a),name+": inline event handler")
             if tag=="meta":
+             if (a.get("name") or "").lower()=="referrer":
+              release_require(a.get("content")=="strict-origin-when-cross-origin",name+": invalid referrer policy")
+              self.referrer+=1
              equiv=(a.get("http-equiv") or "").lower()
              release_require(equiv!="refresh",name+": meta refresh")
              if equiv=="content-security-policy":
@@ -123,7 +237,8 @@ jobs:
             if tag=="a" and "href" in a:
              local_target(a["href"] or "",name,self.names)
              if a.get("target")=="_blank":
-              release_require(bool({"noopener","noreferrer"}&set((a.get("rel") or "").split())),name+": unsafe new-tab link")
+              rels=set((a.get("rel") or "").lower().split())
+              release_require(bool({"noopener","noreferrer"}&rels) and "opener" not in rels,name+": unsafe new-tab link")
            def handle_data(self,data):
             if self.script_data:self.script_text.append(data)
            def handle_endtag(self,tag):
@@ -137,15 +252,21 @@ jobs:
              self.script_data=None;self.script_text=[]
            def finish(self):
             self.close()
-            release_require(self.csp==1 and self.js_count==1 and self.script_data is None,self.name+": expected one CSP and one external script")
+            release_require(self.csp==1 and self.referrer==1 and self.js_count==1 and self.script_data is None,self.name+": expected one CSP and one external script")
 
-          def validate_release_files(names,read):
+          def validate_release_files(names,read,allow_verification=False):
            names=set(names)
            release_require({"index.html","sitemap.xml","robots.txt","favicon.png",".nojekyll"}<=names,"missing required public files")
            release_require(0<len(names)<=MAX_FILES,"file count outside bounds")
-           release_require(all(release_name(n) for n in names),"unexpected public filename")
+           release_require(all(release_name(n) or (allow_verification and verification_name(n)) for n in names),"unexpected public filename")
+           for ext in ("css","js"):
+            hashed=[n for n in names if re.fullmatch(r"assets/site\.[0-9a-f]{12}\."+ext,n)]
+            alias="assets/site."+ext
+            release_require(len(hashed)==1 and alias in names and read(hashed[0])==read(alias),"missing or inconsistent "+ext+" compatibility asset")
            count=0
            for name in sorted(names):
+            if allow_verification and verification_name(name):
+             check_verification(name,read(name));continue
             if name.endswith((".html",".css",".js",".xml",".txt")):
              data=read(name);text=data.decode("utf-8")
              check_secret_signatures(text,name)
@@ -162,17 +283,17 @@ jobs:
              release_require(read(name)==b"",".nojekyll must be empty")
             else:
              data=read(name)
-             release_require(data.startswith((b"\xff\xd8\xff",b"\x89PNG\r\n\x1a\n")) or (data[:4]==b"RIFF" and data[8:12]==b"WEBP") or data[4:12] in (b"ftypavif",b"ftypavis") or data[:4]==b"\x00\x00\x01\x00",name+": unsupported raster image")
+             check_public_image(name,data)
            print(f"Security validation passed: {count} HTML pages, {len(names)} public files.")
 
-          def validate_release_directory(root):
+          def validate_release_directory(root,allow_verification=False):
            files=[]
            for path in root.rglob("*"):
             release_require(not path.is_symlink(),"symbolic link in release")
             if path.is_file():files.append(path)
             else:release_require(path.is_dir(),"unexpected filesystem entry")
            release_require(all(p.stat().st_size<=MAX_FILE for p in files) and sum(p.stat().st_size for p in files)<=MAX_TOTAL,"release size exceeds limits")
-           validate_release_files([p.relative_to(root).as_posix() for p in files],lambda n:(root/n).read_bytes())
+           validate_release_files([p.relative_to(root).as_posix() for p in files],lambda n:(root/n).read_bytes(),allow_verification=allow_verification)
 
           def validate_release_zip(path,extract_to=None):
            with zipfile.ZipFile(path) as z:
@@ -194,21 +315,87 @@ jobs:
               dest=extract_to/name;dest.parent.mkdir(parents=True,exist_ok=True)
               with dest.open("xb") as f:f.write(z.read(name))
 
+          # Search-engine verification files are deliberately outside site.zip.
+          # Preserve their original bytes only after validating the expected inert format.
+          def verification_name(name):
+           return bool(re.fullmatch(r"google[A-Za-z0-9_-]{1,128}\.html",name)) or name=="BingSiteAuth.xml"
+
+          def check_verification(name,data):
+           release_require(verification_name(name) and 0<len(data)<=4096,"invalid verification filename or size")
+           text=data.decode("utf-8-sig").strip()
+           if name.startswith("google"):
+            release_require(text=="google-site-verification: "+name,name+": invalid Google verification content")
+           else:
+            # Bing's XML token file must have no external entities, processing
+            # instructions (apart from the XML declaration), attributes or extra markup.
+            release_require("<!" not in text and not re.search(r"<\?(?!xml\s)",text,re.I),name+": unsafe Bing XML")
+            root=ET.fromstring(text)
+            release_require(root.tag=="users" and not root.attrib and not (root.text or "").strip() and len(root)==1,name+": invalid Bing verification XML")
+            user=root[0]
+            release_require(user.tag=="user" and not user.attrib and len(user)==0 and not (user.tail or "").strip() and bool(re.fullmatch(r"[A-Fa-f0-9]{16,128}",(user.text or "").strip())),name+": invalid Bing verification token")
+
+          def copy_verification_files(repo,out):
+           candidates=sorted(repo.glob("google*.html"))
+           bing=repo/"BingSiteAuth.xml"
+           if bing.exists() or bing.is_symlink():candidates.append(bing)
+           checked=[]
+           release_require(len(candidates)<=32,"too many verification files")
+           for p in candidates:
+            release_require(not p.is_symlink() and p.is_file() and p.stat().st_size<=4096,"unsafe verification file")
+            data=p.read_bytes();check_verification(p.name,data)
+            dest=out/p.name
+            release_require(not dest.exists() and not dest.is_symlink(),"verification file would overwrite website")
+            checked.append((dest,data))
+           for dest,data in checked:
+            with dest.open("xb") as f:f.write(data)
+           print(f"Preserved {len(checked)} validated search-engine verification file(s).")
+           validate_release_directory(out,allow_verification=True)
+
+
+          def security_self_test():
+           # Lightweight negative checks exercise the validator itself before every
+           # build/deploy. Test data is never written to the website or sent anywhere.
+           def reject(fn,description):
+            try:fn()
+            except (ValueError,TypeError,ET.ParseError):return
+            raise ValueError("Release self-test failed: "+description)
+           good="google0123456789abcdef.html"
+           check_verification(good,("google-site-verification: "+good+"\n").encode())
+           check_verification("BingSiteAuth.xml",b"<users><user>0123456789abcdef</user></users>")
+           for name,content in ((good,b"<script>/* test */</script>"),(good,b"google-site-verification: googleOTHER.html"),
+                                ("BingSiteAuth.xml",b"<users><user>TEST</user><script/></users>"),
+                                ("BingSiteAuth.xml",b"<!DOCTYPE users><users/>")):
+            reject(lambda:check_verification(name,content),"verification content")
+           for name in ("../index.html","/index.html","private.env","assets/test.exe","assets/../test.png"):
+            release_require(not release_name(name),"self-test: unexpected filename accepted")
+           reject(lambda:check_secret_signatures("api_key = 'synthetic-test-value'","SELFTEST"),"credential marker")
+           # Minimal complete page, no network activity. CSP must precede resources.
+           js="assets/site.0123456789ab.js"
+           start='<html><head><meta http-equiv="Content-Security-Policy" content="'+CSP+'"><meta name="referrer" content="strict-origin-when-cross-origin"></head><body><script src="'+js+'"></script>'
+           def page(extra):
+            parser=ReleaseHTML("index.html",{"index.html",js})
+            parser.feed(start+extra+"</body></html>");parser.finish()
+           page("")
+           for extra in ('<script>/* test */</script>','<img src="https://example.invalid/test.png">',
+                         '<a href="javascript:void(0)">test</a>','<div onclick="void(0)">test</div>',
+                         '<iframe src="about:blank"></iframe>','<form></form>',
+                         '<meta http-equiv="refresh" content="0">','<a href="https://example.invalid/" target="_blank">test</a>'):
+            reject(lambda:page(extra),"HTML negative case")
+           print("Release security self-test passed.")
+
+
+
+          security_self_test()
           validate_release_zip(Path("site.zip"), Path("publish"))
+          copy_verification_files(Path("."), Path("publish"))
           PYTHON
 
-          # Preserve existing search-engine verification files, never follow links.
-          for file in google*.html BingSiteAuth.xml; do
-            if [ -f "$file" ] && [ ! -L "$file" ]; then
-              cp -- "$file" publish/
-            fi
-          done
-
       - name: Upload website
-        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: publish
+          include-hidden-files: true
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
