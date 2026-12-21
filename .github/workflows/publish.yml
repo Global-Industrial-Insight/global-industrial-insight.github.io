@@ -22,26 +22,193 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/configure-pages@v5
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
-      - name: Unpack website
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+
+      - name: Validate and unpack website
+        shell: bash
         run: |
-          mkdir -p publish
-          unzip -q site.zip -d publish
-          test -f publish/index.html
-          test -f publish/sitemap.xml
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit, unquote
+          import hashlib, json, posixpath, re, stat, zipfile
+          CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                 "img-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; "
+                 "base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'")
+          # Release validation is deliberately dependency-free so the same checks can run
+          # in GitHub Actions before a ZIP is extracted. Keep this block synchronized.
+          MAX_FILES=2000
+          MAX_TOTAL=250*1024*1024
+          MAX_FILE=20*1024*1024
+          SECRET_PATTERNS=(
+           r"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}",
+           r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+           r"AKIA[A-Z0-9]{16}",
+           r"AIza[0-9A-Za-z_-]{35}",
+           r"(?i:(?:api[_-]?key|client[_-]?secret|password|access[_-]?token)\s*[:=]\s*['\"][^'\"]{8,}['\"])",
+          )
+
+          def release_require(condition,message):
+           if not condition:raise ValueError("Release security check: "+message)
+
+          def release_name(name):
+           # Only the public export format: no private source, dotfiles (except
+           # .nojekyll), executable server files, verification tokens, or arbitrary paths.
+           return (name in (".nojekyll","index.html","robots.txt","sitemap.xml","favicon.png") or
+            bool(re.fullmatch(r"(?:[a-z]{2}/)?(?:articles/[a-z0-9-]+/)?index\.html",name)) or
+            bool(re.fullmatch(r"assets/[a-z0-9-]+\.(?:jpg|jpeg|png|webp|avif|ico)",name)) or
+            bool(re.fullmatch(r"assets/site(?:\.[0-9a-f]{12})?\.(?:css|js)",name)))
+
+          def check_secret_signatures(text,name):
+           for pattern in SECRET_PATTERNS:
+            release_require(not re.search(pattern,text),name+": possible credential signature")
+
+          def local_target(value,page,names,resource=False):
+           release_require(bool(value) and not any(ord(c)<32 or ord(c)==127 for c in value),page+": malformed URL")
+           url=urlsplit(value)
+           if url.scheme or url.netloc or value.startswith("//"):
+            release_require(not resource and url.scheme=="https" and bool(url.netloc),page+": nonlocal or unsupported resource")
+            return
+           release_require(not value.startswith("/") and "\\" not in value,page+": invalid local URL")
+           path=unquote(url.path)
+           if not path:return
+           target=posixpath.normpath(posixpath.join(posixpath.dirname(page),path))
+           if path.endswith("/"):target=posixpath.normpath(posixpath.join(target,"index.html"))
+           if target==".":target="index.html"
+           release_require(target in names or target+"/index.html" in names,page+": missing local target "+target)
+
+          class ReleaseHTML(HTMLParser):
+           def __init__(self,name,names):
+            super().__init__(convert_charrefs=True)
+            self.name=name;self.names=names;self.csp=0;self.script_data=None;self.script_text=[];self.js_count=0;self.resource_seen=False
+           def handle_startendtag(self,tag,attrs):
+            self.handle_starttag(tag,attrs)
+            self.handle_endtag(tag)
+           def handle_starttag(self,tag,attrs):
+            a=dict(attrs);name=self.name
+            release_require(len(a)==len(attrs),name+": duplicate attribute")
+            release_require(tag not in {"iframe","frame","frameset","object","embed","base","form","input","textarea","style","foreignobject"},name+": unexpected active element "+tag)
+            release_require(not any(k.startswith("on") for k in a),name+": inline event handler")
+            if tag=="meta":
+             equiv=(a.get("http-equiv") or "").lower()
+             release_require(equiv!="refresh",name+": meta refresh")
+             if equiv=="content-security-policy":
+              release_require(not self.resource_seen and a.get("content")==CSP,name+": missing, changed or late CSP")
+              self.csp+=1
+            if tag=="script":
+             self.resource_seen=True
+             release_require(self.csp==1,name+": resource before security policy")
+             if a.get("src"):
+              release_require((a.get("type") or "") in ("","text/javascript","application/javascript"),name+": unexpected script type")
+              release_require(bool(re.fullmatch(r"(?:\.\./)*assets/site\.[0-9a-f]{12}\.js",a["src"])),name+": unapproved script")
+              self.js_count+=1
+             else:
+              release_require(a.get("type") in ("application/json","application/ld+json"),name+": executable inline script")
+              self.script_data=a.get("id") or a["type"];self.script_text=[]
+            if tag=="link" and (a.get("rel") or "").lower() in ("stylesheet","icon","apple-touch-icon"):
+             self.resource_seen=True
+             release_require(self.csp==1,name+": resource before security policy")
+             local_target(a.get("href") or "",name,self.names,True)
+            for key in ("src","poster","data","xlink:href"):
+             if key in a and a[key]:local_target(a[key],name,self.names,True)
+            release_require("srcset" not in a,name+": srcset requires a resource validation update")
+            if tag=="a" and "href" in a:
+             local_target(a["href"] or "",name,self.names)
+             if a.get("target")=="_blank":
+              release_require(bool({"noopener","noreferrer"}&set((a.get("rel") or "").split())),name+": unsafe new-tab link")
+           def handle_data(self,data):
+            if self.script_data:self.script_text.append(data)
+           def handle_endtag(self,tag):
+            if tag=="script" and self.script_data:
+             value=json.loads("".join(self.script_text))
+             if self.script_data=="legacy-article-routes":
+              release_require(isinstance(value,dict),self.name+": invalid legacy route map")
+              for key,target in value.items():
+               release_require(bool(re.fullmatch(r"article-[a-z0-9-]+",key)) and isinstance(target,str),self.name+": invalid legacy route")
+               local_target(target,self.name,self.names,True)
+             self.script_data=None;self.script_text=[]
+           def finish(self):
+            self.close()
+            release_require(self.csp==1 and self.js_count==1 and self.script_data is None,self.name+": expected one CSP and one external script")
+
+          def validate_release_files(names,read):
+           names=set(names)
+           release_require({"index.html","sitemap.xml","robots.txt","favicon.png",".nojekyll"}<=names,"missing required public files")
+           release_require(0<len(names)<=MAX_FILES,"file count outside bounds")
+           release_require(all(release_name(n) for n in names),"unexpected public filename")
+           count=0
+           for name in sorted(names):
+            if name.endswith((".html",".css",".js",".xml",".txt")):
+             data=read(name);text=data.decode("utf-8")
+             check_secret_signatures(text,name)
+             if name.endswith(".html"):
+              parser=ReleaseHTML(name,names);parser.feed(text);parser.finish();count+=1
+             if name.endswith((".css",".js")):
+              match=re.fullmatch(r"assets/site\.([0-9a-f]{12})\.(?:css|js)",name)
+              if match:release_require(hashlib.sha256(data).hexdigest()[:12]==match[1],name+": content hash mismatch")
+              if name.endswith(".js"):
+               release_require(not re.search(r"\b(?:eval|Function)\s*\(|\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b",text),name+": review unsafe JavaScript operation")
+              else:
+               release_require(not re.search(r"@import\b|url\s*\(",text,re.I),name+": review CSS resource reference")
+            elif name==".nojekyll":
+             release_require(read(name)==b"",".nojekyll must be empty")
+            else:
+             data=read(name)
+             release_require(data.startswith((b"\xff\xd8\xff",b"\x89PNG\r\n\x1a\n")) or (data[:4]==b"RIFF" and data[8:12]==b"WEBP") or data[4:12] in (b"ftypavif",b"ftypavis") or data[:4]==b"\x00\x00\x01\x00",name+": unsupported raster image")
+           print(f"Security validation passed: {count} HTML pages, {len(names)} public files.")
+
+          def validate_release_directory(root):
+           files=[]
+           for path in root.rglob("*"):
+            release_require(not path.is_symlink(),"symbolic link in release")
+            if path.is_file():files.append(path)
+            else:release_require(path.is_dir(),"unexpected filesystem entry")
+           release_require(all(p.stat().st_size<=MAX_FILE for p in files) and sum(p.stat().st_size for p in files)<=MAX_TOTAL,"release size exceeds limits")
+           validate_release_files([p.relative_to(root).as_posix() for p in files],lambda n:(root/n).read_bytes())
+
+          def validate_release_zip(path,extract_to=None):
+           with zipfile.ZipFile(path) as z:
+            infos=z.infolist()
+            release_require(0<len(infos)<=MAX_FILES,"ZIP entry count outside bounds")
+            names=[i.filename for i in infos]
+            release_require(len(set(names))==len(names),"duplicate ZIP entry")
+            for i in infos:
+             mode=i.external_attr>>16
+             release_require(release_name(i.filename) and i.orig_filename==i.filename and not i.is_dir() and stat.S_IFMT(mode) in (0,stat.S_IFREG),"unexpected ZIP path or file type")
+             release_require(not i.flag_bits&1 and i.file_size<=MAX_FILE,"encrypted or oversized ZIP entry")
+            release_require(sum(i.file_size for i in infos)<=MAX_TOTAL,"expanded ZIP exceeds size limit")
+            release_require(z.testzip() is None,"damaged ZIP")
+            validate_release_files(names,z.read)
+            if extract_to is not None:
+             release_require(not extract_to.is_symlink() and (not extract_to.exists() or (extract_to.is_dir() and not any(extract_to.iterdir()))),"extraction directory must be empty")
+             extract_to.mkdir(parents=True,exist_ok=True)
+             for name in names:
+              dest=extract_to/name;dest.parent.mkdir(parents=True,exist_ok=True)
+              with dest.open("xb") as f:f.write(z.read(name))
+
+          validate_release_zip(Path("site.zip"), Path("publish"))
+          PYTHON
+
+          # Preserve existing search-engine verification files, never follow links.
           for file in google*.html BingSiteAuth.xml; do
-            if [ -f "$file" ]; then
-              cp "$file" publish/
+            if [ -f "$file" ] && [ ! -L "$file" ]; then
+              cp -- "$file" publish/
             fi
           done
 
-      - uses: actions/upload-pages-artifact@v4
+      - name: Upload website
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
         with:
           path: publish
 
-      - uses: actions/deploy-pages@v4
+      - name: Deploy to GitHub Pages
         id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
