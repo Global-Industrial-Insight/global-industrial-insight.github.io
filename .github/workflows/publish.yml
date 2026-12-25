@@ -196,9 +196,11 @@ jobs:
            if target==".":target="index.html"
            release_require(target in names or target+"/index.html" in names,page+": missing local target "+target)
 
+          BASE_LENGTH=3511
+          F01_JS='d4065df85c9451b5ab179847d9ddfcdaf2bd947d09957f8a45d8e179536d9405'
           PREVIOUS_JS='abae24208ec900257af4cd5d63ece313efa9afc14a04ed2e9b0c6ca7017604bf'
           BASE_JS='6c05711daebd2e38f89798f0522c22ad56f8eec274792002b429aea16e58a7ec'
-          OPT_JS='d4065df85c9451b5ab179847d9ddfcdaf2bd947d09957f8a45d8e179536d9405'
+          OPT_JS='5e807d600b3f4e56a6e647a34b58ba862427d7c6ab343319771987e7266ae8a7'
           OPT_CSP=CSP.replace("script-src 'self'","script-src 'self' https://static.cloudflareinsights.com/beacon.min.js").replace("connect-src 'none'","connect-src https://cloudflareinsights.com/cdn-cgi/rum")
           class ReleaseHTML(HTMLParser):
            def __init__(self,name,names):
@@ -270,7 +272,7 @@ jobs:
             alias="assets/site."+ext
             release_require(len(hashed)==1 and alias in names and read(hashed[0])==read(alias),"missing or inconsistent "+ext+" compatibility asset")
            js_hash=hashlib.sha256(read("assets/site.js")).hexdigest()
-           release_require(js_hash in (BASE_JS,OPT_JS,PREVIOUS_JS),"Unrecognized site code")
+           release_require(js_hash in (BASE_JS,OPT_JS,PREVIOUS_JS,F01_JS),"Unrecognized site code")
            count=0
            for name in sorted(names):
             if allow_verification and verification_name(name):
@@ -281,7 +283,7 @@ jobs:
              if name.endswith(".html"):
               parser=ReleaseHTML(name,names)
               parser.expected_js="assets/site."+js_hash[:12]+".js"
-              if js_hash in (OPT_JS,PREVIOUS_JS):
+              if js_hash in (OPT_JS,PREVIOUS_JS,F01_JS):
                parser.policy=OPT_CSP
                release_require('data-gii-brand-test' not in text and 'data-cf-beacon' not in text and '<footer' in text,name+": incompatible analytics page")
               parser.feed(text);parser.finish();count+=1
