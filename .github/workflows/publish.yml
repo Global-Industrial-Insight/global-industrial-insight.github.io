@@ -196,10 +196,14 @@ jobs:
            if target==".":target="index.html"
            release_require(target in names or target+"/index.html" in names,page+": missing local target "+target)
 
+          PREVIOUS_JS='abae24208ec900257af4cd5d63ece313efa9afc14a04ed2e9b0c6ca7017604bf'
+          BASE_JS='6c05711daebd2e38f89798f0522c22ad56f8eec274792002b429aea16e58a7ec'
+          OPT_JS='d4065df85c9451b5ab179847d9ddfcdaf2bd947d09957f8a45d8e179536d9405'
+          OPT_CSP=CSP.replace("script-src 'self'","script-src 'self' https://static.cloudflareinsights.com/beacon.min.js").replace("connect-src 'none'","connect-src https://cloudflareinsights.com/cdn-cgi/rum")
           class ReleaseHTML(HTMLParser):
            def __init__(self,name,names):
             super().__init__(convert_charrefs=True)
-            self.name=name;self.names=names;self.csp=0;self.referrer=0;self.script_data=None;self.script_text=[];self.js_count=0;self.resource_seen=False
+            self.policy=CSP;self.expected_js=None;self.name=name;self.names=names;self.csp=0;self.referrer=0;self.script_data=None;self.script_text=[];self.js_count=0;self.resource_seen=False
            def handle_startendtag(self,tag,attrs):
             self.handle_starttag(tag,attrs)
             self.handle_endtag(tag)
@@ -215,7 +219,7 @@ jobs:
              equiv=(a.get("http-equiv") or "").lower()
              release_require(equiv!="refresh",name+": meta refresh")
              if equiv=="content-security-policy":
-              release_require(not self.resource_seen and a.get("content")==CSP,name+": missing, changed or late CSP")
+              release_require(not self.resource_seen and a.get("content")==self.policy,name+": missing, changed or late CSP")
               self.csp+=1
             if tag=="script":
              self.resource_seen=True
@@ -223,10 +227,12 @@ jobs:
              if a.get("src"):
               release_require((a.get("type") or "") in ("","text/javascript","application/javascript"),name+": unexpected script type")
               release_require(bool(re.fullmatch(r"(?:\.\./)*assets/site\.[0-9a-f]{12}\.js",a["src"])),name+": unapproved script")
+              release_require(not self.expected_js or a["src"]=="../"*name.count("/") + self.expected_js,name+": incorrect script path")
               self.js_count+=1
              else:
               release_require(a.get("type") in ("application/json","application/ld+json"),name+": executable inline script")
               self.script_data=a.get("id") or a["type"];self.script_text=[]
+            if tag=="link":release_require(not set((a.get("rel") or "").lower().split()) & {"preload","preconnect","prefetch","dns-prefetch","modulepreload","prerender"},name+": network hint")
             if tag=="link" and (a.get("rel") or "").lower() in ("stylesheet","icon","apple-touch-icon"):
              self.resource_seen=True
              release_require(self.csp==1,name+": resource before security policy")
@@ -263,6 +269,8 @@ jobs:
             hashed=[n for n in names if re.fullmatch(r"assets/site\.[0-9a-f]{12}\."+ext,n)]
             alias="assets/site."+ext
             release_require(len(hashed)==1 and alias in names and read(hashed[0])==read(alias),"missing or inconsistent "+ext+" compatibility asset")
+           js_hash=hashlib.sha256(read("assets/site.js")).hexdigest()
+           release_require(js_hash in (BASE_JS,OPT_JS,PREVIOUS_JS),"Unrecognized site code")
            count=0
            for name in sorted(names):
             if allow_verification and verification_name(name):
@@ -271,7 +279,12 @@ jobs:
              data=read(name);text=data.decode("utf-8")
              check_secret_signatures(text,name)
              if name.endswith(".html"):
-              parser=ReleaseHTML(name,names);parser.feed(text);parser.finish();count+=1
+              parser=ReleaseHTML(name,names)
+              parser.expected_js="assets/site."+js_hash[:12]+".js"
+              if js_hash in (OPT_JS,PREVIOUS_JS):
+               parser.policy=OPT_CSP
+               release_require('data-gii-brand-test' not in text and 'data-cf-beacon' not in text and '<footer' in text,name+": incompatible analytics page")
+              parser.feed(text);parser.finish();count+=1
              if name.endswith((".css",".js")):
               match=re.fullmatch(r"assets/site\.([0-9a-f]{12})\.(?:css|js)",name)
               if match:release_require(hashlib.sha256(data).hexdigest()[:12]==match[1],name+": content hash mismatch")
@@ -386,6 +399,8 @@ jobs:
 
 
           security_self_test()
+          with zipfile.ZipFile("site.zip") as z:
+           release_require(hashlib.sha256(z.read("assets/site.js")).hexdigest()==OPT_JS,"Expected approved GII consent code")
           validate_release_zip(Path("site.zip"), Path("publish"))
           copy_verification_files(Path("."), Path("publish"))
           PYTHON
